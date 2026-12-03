@@ -1,11 +1,17 @@
+import asyncio
+import base64
+import binascii
+import mimetypes
 import os
+import re
+import secrets
 import time
 from datetime import date, timedelta
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 API_KEY = os.environ["REPAIRSHOPR_API_KEY"].strip()
 SECRET = os.environ["MCP_SECRET_PATH"]
@@ -217,6 +223,119 @@ def technician_revenue(user_id: int, start_date: str, end_date: str = "") -> dic
         "total_invoiced": round(sum(i["total"] for i in invoices), 2),
         "invoices": invoices,
     }
+
+
+# ---------- Ticket attachments (photos / files on a work order) ----------
+
+PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://repairshopr-connecter.onrender.com").rstrip("/")
+UPLOADS = {}                      # token -> {"name", "mime", "data", "expires", "hits"}
+UPLOAD_TTL = 6 * 3600             # keep a file available for RepairShopr to pick up
+MAX_FILE = 20 * 1024 * 1024       # 20 MB per file
+MAX_HELD = 80 * 1024 * 1024       # 80 MB held in memory at once
+
+
+def _purge_uploads():
+    now = time.time()
+    for k in [k for k, v in UPLOADS.items() if v["expires"] < now]:
+        UPLOADS.pop(k, None)
+    while UPLOADS and sum(len(v["data"]) for v in UPLOADS.values()) > MAX_HELD:
+        oldest = min(UPLOADS, key=lambda k: UPLOADS[k]["expires"])
+        UPLOADS.pop(oldest, None)
+
+
+def _clean_filename(name):
+    name = re.sub(r"[^A-Za-z0-9._ -]", "", (name or "").strip()).strip(" .")
+    return name or "photo.jpg"
+
+
+def _attachment_list(ticket):
+    out = []
+    for a in ticket.get("attachments") or []:
+        f = a.get("file") or {}
+        out.append({
+            "id": a.get("id"),
+            "file_name": a.get("file_name") or f.get("filename"),
+            "url": f.get("url") if isinstance(f, dict) else f,
+            "created_at": a.get("created_at"),
+        })
+    return out
+
+
+@mcp.custom_route("/files/{token}/{filename}", methods=["GET", "HEAD"])
+async def serve_upload(request: Request):
+    _purge_uploads()
+    item = UPLOADS.get(request.path_params["token"])
+    if not item:
+        return Response("Not found", status_code=404)
+    if request.method == "GET":
+        item["hits"] += 1
+    return Response(item["data"], media_type=item["mime"],
+                    headers={"Content-Disposition": f'inline; filename="{item["name"]}"'})
+
+
+@mcp.tool()
+async def attach_ticket_file(ticket_number: str, filename: str, base64Content: str = "", file_url: str = "", contentMimeType: str = "") -> dict:
+    """Attach a photo or file to a ticket's Attachments section in RepairShopr, by work order number (e.g. 59879). Give the file one of two ways: base64Content = the file's bytes, base64 encoded (a file reference is fine where the app supports it), or file_url = a public link RepairShopr can download. filename is the name shown on the ticket, e.g. '59879 Ray Raap packed.jpg'. One file per call."""
+    filename = _clean_filename(filename)
+    tid = ticket_id_from_number(ticket_number)
+    token = None
+
+    if base64Content:
+        b64 = base64Content.strip()
+        if b64.startswith("sha256:"):
+            raise ValueError("The file reference was not filled in with the file's content. Send the real base64 bytes or use file_url.")
+        if b64.startswith("data:") and "," in b64:
+            b64 = b64.split(",", 1)[1]
+        try:
+            data = base64.b64decode(re.sub(r"\s+", "", b64), validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("base64Content is not valid base64")
+        if not data:
+            raise ValueError("The file is empty")
+        if len(data) > MAX_FILE:
+            raise ValueError("File is over the 20 MB limit")
+        mime = contentMimeType or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        _purge_uploads()
+        token = secrets.token_urlsafe(32)
+        UPLOADS[token] = {"name": filename, "mime": mime, "data": data,
+                          "expires": time.time() + UPLOAD_TTL, "hits": 0}
+        url = f"{PUBLIC_URL}/files/{token}/{filename.replace(' ', '_')}"
+    elif file_url:
+        if not file_url.lower().startswith("https://"):
+            raise ValueError("file_url must start with https://")
+        url = file_url
+    else:
+        raise ValueError("Give base64Content or file_url")
+
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post(f"{BASE}/tickets/{tid}/attach_file_url", headers=HEADERS,
+                              json={"files": [{"url": url, "filename": filename}]})
+        if r.status_code >= 300:
+            UPLOADS.pop(token, None)
+            return {"attached": False, "status": r.status_code, "body": r.text[:500]}
+        # give RepairShopr a moment to pick the file up, then read the ticket back
+        for _ in range(10):
+            if token is None or UPLOADS.get(token, {}).get("hits"):
+                break
+            await asyncio.sleep(1)
+        t = (await client.get(f"{BASE}/tickets/{tid}", headers=HEADERS)).json().get("ticket", {})
+
+    return {
+        "attached": True,
+        "ticket": ticket_number,
+        "filename": filename,
+        "size_bytes": len(UPLOADS[token]["data"]) if token in UPLOADS else None,
+        "picked_up_by_repairshopr": bool(UPLOADS[token]["hits"]) if token in UPLOADS else None,
+        "attachments_on_ticket": _attachment_list(t),
+    }
+
+
+@mcp.tool()
+def list_ticket_attachments(ticket_number: str) -> dict:
+    """List the photos and files attached to a ticket by work order number."""
+    tid = ticket_id_from_number(ticket_number)
+    t = get(f"/tickets/{tid}").get("ticket", {})
+    return {"ticket": ticket_number, "attachments": _attachment_list(t)}
 
 
 # ---------- Inventory (add items from a photo) ----------
