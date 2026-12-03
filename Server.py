@@ -1,17 +1,19 @@
 import asyncio
 import base64
 import binascii
+import html
 import mimetypes
 import os
 import re
 import secrets
+import tempfile
 import time
 from datetime import date, timedelta
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 API_KEY = os.environ["REPAIRSHOPR_API_KEY"].strip()
 SECRET = os.environ["MCP_SECRET_PATH"]
@@ -228,24 +230,48 @@ def technician_revenue(user_id: int, start_date: str, end_date: str = "") -> dic
 # ---------- Ticket attachments (photos / files on a work order) ----------
 
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://repairshopr-connecter.onrender.com").rstrip("/")
-UPLOADS = {}                      # token -> {"name", "mime", "data", "expires", "hits"}
-UPLOAD_TTL = 6 * 3600             # keep a file available for RepairShopr to pick up
-MAX_FILE = 20 * 1024 * 1024       # 20 MB per file
-MAX_HELD = 80 * 1024 * 1024       # 80 MB held in memory at once
+UPLOAD_KEY = os.environ.get("UPLOAD_KEY", "").strip()   # secret in the staff upload page link
+UPLOAD_DIR = tempfile.mkdtemp(prefix="rs_uploads_")
+UPLOADS = {}                       # token -> {"name", "mime", "path", "size", "expires", "hits"}
+UPLOAD_TTL = 6 * 3600              # keep a file available for RepairShopr to pick up
+MAX_FILE = 150 * 1024 * 1024       # 150 MB per file
+MAX_HELD = 600 * 1024 * 1024       # 600 MB held on disk at once
+
+
+def _drop_upload(token):
+    item = UPLOADS.pop(token, None)
+    if item:
+        try:
+            os.remove(item["path"])
+        except OSError:
+            pass
 
 
 def _purge_uploads():
     now = time.time()
     for k in [k for k, v in UPLOADS.items() if v["expires"] < now]:
-        UPLOADS.pop(k, None)
-    while UPLOADS and sum(len(v["data"]) for v in UPLOADS.values()) > MAX_HELD:
-        oldest = min(UPLOADS, key=lambda k: UPLOADS[k]["expires"])
-        UPLOADS.pop(oldest, None)
+        _drop_upload(k)
+    while UPLOADS and sum(v["size"] for v in UPLOADS.values()) > MAX_HELD:
+        _drop_upload(min(UPLOADS, key=lambda k: UPLOADS[k]["expires"]))
 
 
 def _clean_filename(name):
-    name = re.sub(r"[^A-Za-z0-9._ -]", "", (name or "").strip()).strip(" .")
+    name = os.path.basename((name or "").replace("\\", "/"))
+    name = re.sub(r"[^A-Za-z0-9._ -]", "", name).strip(" .")
     return name or "photo.jpg"
+
+
+def _new_upload(filename, mime=""):
+    """Reserve a slot for a file; returns (token, path, public url)."""
+    _purge_uploads()
+    token = secrets.token_urlsafe(32)
+    path = os.path.join(UPLOAD_DIR, token)
+    UPLOADS[token] = {
+        "name": filename,
+        "mime": mime or mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        "path": path, "size": 0, "expires": time.time() + UPLOAD_TTL, "hits": 0,
+    }
+    return token, path, f"{PUBLIC_URL}/files/{token}/{filename.replace(' ', '_')}"
 
 
 def _attachment_list(ticket):
@@ -254,31 +280,52 @@ def _attachment_list(ticket):
         f = a.get("file") or {}
         out.append({
             "id": a.get("id"),
-            "file_name": a.get("file_name") or f.get("filename"),
+            "file_name": a.get("file_name") or (f.get("filename") if isinstance(f, dict) else None),
             "url": f.get("url") if isinstance(f, dict) else f,
             "created_at": a.get("created_at"),
         })
     return out
 
 
+async def _attach_urls(tid, files, tokens=(), wait=10):
+    """files = [{"url", "filename"}]. Tells RepairShopr to pull them onto the ticket, then reads the ticket back."""
+    async with httpx.AsyncClient(timeout=120) as client:
+        r = await client.post(f"{BASE}/tickets/{tid}/attach_file_url", headers=HEADERS, json={"files": files})
+        if r.status_code >= 300:
+            for t in tokens:
+                _drop_upload(t)
+            return {"attached": False, "status": r.status_code, "body": r.text[:500]}
+        for _ in range(wait):
+            if all(UPLOADS.get(t, {}).get("hits") for t in tokens):
+                break
+            await asyncio.sleep(1)
+        t = (await client.get(f"{BASE}/tickets/{tid}", headers=HEADERS)).json().get("ticket", {})
+    return {
+        "attached": True,
+        "files": [f["filename"] for f in files],
+        "picked_up_by_repairshopr": [bool(UPLOADS.get(t, {}).get("hits")) for t in tokens],
+        "attachments_on_ticket": _attachment_list(t),
+    }
+
+
 @mcp.custom_route("/files/{token}/{filename}", methods=["GET", "HEAD"])
 async def serve_upload(request: Request):
     _purge_uploads()
     item = UPLOADS.get(request.path_params["token"])
-    if not item:
+    if not item or not os.path.exists(item["path"]):
         return Response("Not found", status_code=404)
     if request.method == "GET":
         item["hits"] += 1
-    return Response(item["data"], media_type=item["mime"],
-                    headers={"Content-Disposition": f'inline; filename="{item["name"]}"'})
+    return FileResponse(item["path"], media_type=item["mime"], filename=item["name"],
+                        content_disposition_type="inline")
 
 
 @mcp.tool()
 async def attach_ticket_file(ticket_number: str, filename: str, base64Content: str = "", file_url: str = "", contentMimeType: str = "") -> dict:
-    """Attach a photo or file to a ticket's Attachments section in RepairShopr, by work order number (e.g. 59879). Give the file one of two ways: base64Content = the file's bytes, base64 encoded (a file reference is fine where the app supports it), or file_url = a public link RepairShopr can download. filename is the name shown on the ticket, e.g. '59879 Ray Raap packed.jpg'. One file per call."""
+    """Attach a photo or file to a ticket's Attachments section in RepairShopr, by work order number (e.g. 59879). Give the file one of two ways: base64Content = the file's actual bytes, base64 encoded, or file_url = a public https link RepairShopr can download. filename is the name shown on the ticket, e.g. '59879 Ray Raap packed.jpg'. One file per call. For photos and clips on a phone, staff can use the upload page instead (see upload_page_link)."""
     filename = _clean_filename(filename)
-    tid = ticket_id_from_number(ticket_number)
-    token = None
+    tid = await asyncio.to_thread(ticket_id_from_number, ticket_number)
+    tokens = []
 
     if base64Content:
         b64 = base64Content.strip()
@@ -293,13 +340,12 @@ async def attach_ticket_file(ticket_number: str, filename: str, base64Content: s
         if not data:
             raise ValueError("The file is empty")
         if len(data) > MAX_FILE:
-            raise ValueError("File is over the 20 MB limit")
-        mime = contentMimeType or mimetypes.guess_type(filename)[0] or "application/octet-stream"
-        _purge_uploads()
-        token = secrets.token_urlsafe(32)
-        UPLOADS[token] = {"name": filename, "mime": mime, "data": data,
-                          "expires": time.time() + UPLOAD_TTL, "hits": 0}
-        url = f"{PUBLIC_URL}/files/{token}/{filename.replace(' ', '_')}"
+            raise ValueError("File is over the size limit")
+        token, path, url = _new_upload(filename, contentMimeType)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        UPLOADS[token]["size"] = len(data)
+        tokens.append(token)
     elif file_url:
         if not file_url.lower().startswith("https://"):
             raise ValueError("file_url must start with https://")
@@ -307,27 +353,9 @@ async def attach_ticket_file(ticket_number: str, filename: str, base64Content: s
     else:
         raise ValueError("Give base64Content or file_url")
 
-    async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.post(f"{BASE}/tickets/{tid}/attach_file_url", headers=HEADERS,
-                              json={"files": [{"url": url, "filename": filename}]})
-        if r.status_code >= 300:
-            UPLOADS.pop(token, None)
-            return {"attached": False, "status": r.status_code, "body": r.text[:500]}
-        # give RepairShopr a moment to pick the file up, then read the ticket back
-        for _ in range(10):
-            if token is None or UPLOADS.get(token, {}).get("hits"):
-                break
-            await asyncio.sleep(1)
-        t = (await client.get(f"{BASE}/tickets/{tid}", headers=HEADERS)).json().get("ticket", {})
-
-    return {
-        "attached": True,
-        "ticket": ticket_number,
-        "filename": filename,
-        "size_bytes": len(UPLOADS[token]["data"]) if token in UPLOADS else None,
-        "picked_up_by_repairshopr": bool(UPLOADS[token]["hits"]) if token in UPLOADS else None,
-        "attachments_on_ticket": _attachment_list(t),
-    }
+    out = await _attach_urls(tid, [{"url": url, "filename": filename}], tokens)
+    out["ticket"] = ticket_number
+    return out
 
 
 @mcp.tool()
@@ -336,6 +364,128 @@ def list_ticket_attachments(ticket_number: str) -> dict:
     tid = ticket_id_from_number(ticket_number)
     t = get(f"/tickets/{tid}").get("ticket", {})
     return {"ticket": ticket_number, "attachments": _attachment_list(t)}
+
+
+@mcp.tool()
+def upload_page_link(ticket_number: str = "") -> dict:
+    """Link to the staff upload page: open it on a phone or computer, pick photos or video clips, and they go onto the ticket's Attachments. Pass a work order number to pre-fill it. The link is private to Tek Media Group staff; do not give it to customers."""
+    if not UPLOAD_KEY:
+        return {"error": "Upload page is not turned on (UPLOAD_KEY is not set on the server)."}
+    url = f"{PUBLIC_URL}/upload/{UPLOAD_KEY}"
+    if ticket_number:
+        url += f"?ticket={re.sub(r'[^0-9]', '', ticket_number)}"
+    return {"url": url}
+
+
+# ---------- Staff upload page (phone/computer -> ticket attachments) ----------
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Ticket photos</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#f3f4f6;color:#111}
+main{max-width:520px;margin:0 auto;padding:20px 16px}
+h1{font-size:22px;margin:8px 0 16px}
+label{display:block;font-weight:600;margin:16px 0 6px}
+input[type=text],input[type=file]{width:100%;box-sizing:border-box;font-size:20px;padding:14px;border:1px solid #9ca3af;border-radius:10px;background:#fff}
+button{width:100%;margin-top:22px;font-size:20px;font-weight:700;padding:16px;border:0;border-radius:10px;background:#111;color:#fff}
+button[disabled]{background:#6b7280}
+.box{padding:14px;border-radius:10px;margin:0 0 16px;font-size:17px;line-height:1.4}
+.ok{background:#dcfce7;border:1px solid #16a34a}.bad{background:#fee2e2;border:1px solid #dc2626}
+small{color:#4b5563}ul{margin:8px 0 0;padding-left:20px}
+</style></head><body><main>
+<h1>Add photos or clips to a ticket</h1>
+__MESSAGE__
+<form method="post" enctype="multipart/form-data" onsubmit="var b=document.getElementById('go');b.disabled=true;b.textContent='Uploading, keep this page open...';">
+<label for="t">Work order number</label>
+<input id="t" type="text" name="ticket" inputmode="numeric" pattern="[0-9]+" required value="__TICKET__">
+<label for="f">Photos or video clips</label>
+<input id="f" type="file" name="files" accept="image/*,video/*,application/pdf" multiple required>
+<small>You can pick several at once. Up to 150 MB each.</small>
+<button id="go" type="submit">Add to ticket</button>
+</form></main></body></html>"""
+
+
+def _page(message="", ticket="", status=200):
+    body = PAGE.replace("__MESSAGE__", message).replace("__TICKET__", html.escape(ticket or "", quote=True))
+    return HTMLResponse(body, status_code=status, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+def _upload_key_ok(request):
+    return bool(UPLOAD_KEY) and secrets.compare_digest(request.path_params.get("key", ""), UPLOAD_KEY)
+
+
+@mcp.custom_route("/upload/{key}", methods=["GET", "POST"])
+async def upload_page(request: Request):
+    if not _upload_key_ok(request):
+        return Response("Not found", status_code=404)
+    if request.method == "GET":
+        return _page(ticket=re.sub(r"[^0-9]", "", request.query_params.get("ticket", "")))
+
+    tokens = []
+    try:
+        form = await request.form(max_files=30)
+        number = re.sub(r"[^0-9]", "", str(form.get("ticket") or ""))
+        uploads = [f for f in form.getlist("files") if getattr(f, "filename", "")]
+        if not number:
+            return _page('<div class="box bad">Enter the work order number.</div>', status=400)
+        if not uploads:
+            return _page('<div class="box bad">Pick at least one photo or clip.</div>', number, 400)
+
+        try:
+            data = await asyncio.to_thread(get, "/tickets", {"number": number})
+        except Exception:
+            return _page('<div class="box bad">Could not reach RepairShopr. Try again.</div>', number, 502)
+        ticket = next((t for t in data.get("tickets", []) if str(t.get("number")) == number), None)
+        if not ticket:
+            return _page(f'<div class="box bad">Ticket {html.escape(number)} was not found.</div>', number, 404)
+        customer = _clean_filename(ticket.get("customer_business_then_name") or "")
+        if customer == "photo.jpg":
+            customer = ""
+
+        files = []
+        for up in uploads:
+            original = _clean_filename(up.filename)
+            name = original if original.startswith(number) else " ".join(x for x in (number, customer, original) if x)
+            token, path, url = _new_upload(name, up.content_type or "")
+            tokens.append(token)
+            size = 0
+            with open(path, "wb") as fh:
+                while True:
+                    chunk = await up.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_FILE:
+                        raise ValueError(f"{original} is over 150 MB. Trim or shrink it and try again.")
+                    fh.write(chunk)
+            if not size:
+                raise ValueError(f"{original} came through empty. Try again.")
+            UPLOADS[token]["size"] = size
+            files.append({"url": url, "filename": name})
+
+        result = await _attach_urls(ticket["id"], files, tokens, wait=25)
+    except ValueError as e:
+        for t in tokens:
+            _drop_upload(t)
+        return _page(f'<div class="box bad">{html.escape(str(e))}</div>', status=400)
+    except Exception as e:
+        for t in tokens:
+            _drop_upload(t)
+        print(f"upload page error: {type(e).__name__}: {e}")
+        return _page('<div class="box bad">Something went wrong. Nothing was added. Try again.</div>', status=500)
+
+    who = html.escape(ticket.get("customer_business_then_name") or "")
+    what = html.escape(ticket.get("subject") or "")
+    if not result.get("attached"):
+        print(f"attach_file_url failed: {result}")
+        msg = (f'<div class="box bad">RepairShopr refused the files for ticket {html.escape(number)} '
+               f'(error {result.get("status")}). Nothing was added.</div>')
+        return _page(msg, number, 502)
+    names = "".join(f"<li>{html.escape(f['filename'])}</li>" for f in files)
+    msg = (f'<div class="box ok"><b>Sent {len(files)} file{"s" if len(files) != 1 else ""} to ticket {html.escape(number)}</b>'
+           f'<br>{who}<br><small>{what}</small><ul>{names}</ul></div>')
+    return _page(msg, number)
 
 
 # ---------- Inventory (add items from a photo) ----------
