@@ -1,1 +1,2 @@
-mcphttpx
+mcp<2
+httpx
