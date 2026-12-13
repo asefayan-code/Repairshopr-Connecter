@@ -231,11 +231,6 @@ def technician_revenue(user_id: int, start_date: str, end_date: str = "") -> dic
 
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://repairshopr-connecter.onrender.com").rstrip("/")
 UPLOAD_KEY = os.environ.get("UPLOAD_KEY", "").strip()   # secret in the staff upload page link
-HUB_URL = os.environ.get("HUB_URL", "").strip().rstrip("/")   # the separate button-page site, if there is one
-
-
-def _home_url():
-    return f"{HUB_URL}/{UPLOAD_KEY}" if HUB_URL else f"/staff/{UPLOAD_KEY}"
 UPLOAD_DIR = tempfile.mkdtemp(prefix="rs_uploads_")
 UPLOADS = {}                       # token -> {"name", "mime", "path", "size", "expires", "hits"}
 UPLOAD_TTL = 6 * 3600              # keep a file available for RepairShopr to pick up
@@ -777,7 +772,7 @@ th{background:#f3f4f6;width:32%}
 @media print{body{background:#fff}.bar,.warn{display:none}.card{border:0;padding:0}main{padding:0}}
 </style></head><body><main>
 <div class="bar"><button class="btn" onclick="window.print()">Print intake slip</button>
-<a class="btn l" href="__FORM__">New ticket</a><a class="btn l" href="__RS__" target="_blank" rel="noopener">Open in RepairShopr</a></div>
+<a class="btn l" href="__FORM__">New ticket</a><a class="btn l" href="__HOME__">Home</a><a class="btn l" href="__RS__" target="_blank" rel="noopener">Open in RepairShopr</a></div>
 __WARN__
 <div class="card">
 <h1>Work order __NUMBER__</h1>
@@ -860,7 +855,7 @@ async def intake_page(request: Request):
                 .replace("__ISSUES__", _opts(INTAKE_ISSUES, "GENERAL SERVICE"))
                 .replace("__STATUSES__", _opts(INTAKE_STATUSES, "New"))
                 .replace("__TECHS__", people).replace("__STAFF__", staff)
-                .replace("__HOME__", _home_url()))
+                .replace("__HOME__", f"/staff/{UPLOAD_KEY}"))
         return HTMLResponse(page, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
     tokens = []
@@ -1011,7 +1006,7 @@ async def intake_page(request: Request):
     else:
         items_html = "<p>Came in with the unit: nothing besides the unit.</p>"
     slip = (INTAKE_SLIP.replace("__NUMBER__", e(number)).replace("__DATE__", date.today().strftime("%b %d, %Y"))
-            .replace("__FORM__", form_url).replace("__RS__", f"https://techmediagroup.repairshopr.com/tickets/{int(ticket['id'])}")
+            .replace("__FORM__", form_url).replace("__HOME__", f"/staff/{UPLOAD_KEY}").replace("__RS__", f"https://techmediagroup.repairshopr.com/tickets/{int(ticket['id'])}")
             .replace("__WARN__", "".join(f'<div class="warn">{e(w)}</div>' for w in warnings))
             .replace("__ROWS__", rows_html).replace("__ITEMS__", items_html))
     return HTMLResponse(slip, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
@@ -1059,7 +1054,7 @@ def _staff_shell(title, sub, body):
     page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">'
             f'<title>{html.escape(title)}</title><style>{STAFF_CSS}</style></head><body>'
-            f'<header><a href="{_home_url()}">Tek Media Group</a> <small>{html.escape(sub)}</small></header>'
+            f'<header><a href="/staff/{UPLOAD_KEY}">Tek Media Group</a> <small>{html.escape(sub)}</small></header>'
             f'<main>{body}</main></body></html>')
     return HTMLResponse(page, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -1079,8 +1074,6 @@ HUB_LINKS = [  # (label, note, url, color) - the other Tek Media Group tools, ea
 async def staff_home(request: Request):
     if not _upload_key_ok(request):
         return Response("Not found", status_code=404)
-    if HUB_URL:  # the button page has its own site
-        return Response(status_code=302, headers={"Location": _home_url()})
     k, e = UPLOAD_KEY, html.escape
     own = [
         ("Start service ticket", "In-house intake", f"/intake/{k}", "#111111"),
@@ -1289,7 +1282,7 @@ def staff_home_link() -> dict:
     """Link to the staff home page with the big buttons: Start service ticket (in-house intake form), Check inventory, Add photos to a ticket. Private to Tek Media Group staff; do not give it to customers."""
     if not UPLOAD_KEY:
         return {"error": "Staff pages are not turned on (UPLOAD_KEY is not set on the server)."}
-    return {"url": _home_url() if HUB_URL else f"{PUBLIC_URL}/staff/{UPLOAD_KEY}"}
+    return {"url": f"{PUBLIC_URL}/staff/{UPLOAD_KEY}"}
 
 
 # ---------- Inventory (add items from a photo) ----------
